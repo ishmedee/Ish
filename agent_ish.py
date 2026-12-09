@@ -218,6 +218,15 @@ THREAD_WINDOW_DAYS = 4
 THREAD_MAX_POSTS = 2
 THREAD_BREAKOUT_SCORE = 75
 
+# ── Prime-slot hold ───────────────────────────────────────────
+# 21:00 reaches 2-3x more people than any other slot (median 2,843 vs
+# 382-1,247, Nov 24-Dec 5). At the 17:00 and 19:00 runs, the single best
+# pending story is held back for 21:00 when it scores >= PRIME_HOLD_SCORE
+# and another eligible story exists; otherwise it posts as usual.
+PRIME_HOUR = 21
+PRIME_HOLD_HOURS = (17, 19)
+PRIME_HOLD_SCORE = 65
+
 # ── Card length limits ────────────────────────────────────────
 # Cards over ~760 chars hit 5% vs 21% under ~600, inside every topic.
 TITLE_MAX_CHARS = 80
@@ -231,13 +240,18 @@ CARD_MAX_CHARS = 600     # title + bullets + why
 # confrontation/scandal 22%, smuggling/fraud 20%, personal money 18%,
 # practical life 13%, other 9%, procedural/statistics 5%, courts of public
 # figures 3%. Revisit monthly from the `insights` report.
+# Dec 10 2026 retune from 109 Reels under the new scoring (insights data,
+# >10k share): human drama 36% (12.9s avg watch), money 25%, confrontation
+# 9%, practical 7% (30 posts — big only for disaster warnings / household-
+# wide rules), other 0% (median 351). Small groups (fraud, courts,
+# procedural: n=5-10) left unchanged.
 TOPIC_ADJ = {
-    "human_drama": 10,
+    "human_drama": 14,
     "confrontation": 8,
     "fraud": 8,
-    "money": 6,
-    "practical": 0,
-    "other": 0,
+    "money": 8,
+    "practical": -3,
+    "other": -5,
     "procedural": -10,
     "courts": -15,
 }
@@ -336,7 +350,11 @@ SCORING_RULES = """ГАРЧИГ (хамгийн чухал — хүмүүс га
   money         — иргэдийн хармаанд шууд: тэтгэвэр, цалин, тэтгэмж, татвар,
                   үнэ, тариф, түлш, зээл, хүүхдийн мөнгө
   practical     — өдөр тутамд хэрэгтэй мэдээлэл: шинэ журам хэзээнээс
-                  мөрдөх, хуваарь, зам хаалт, бүртгэл, анхааруулга
+                  мөрдөх, хуваарь, зам хаалт, бүртгэл, анхааруулга.
+                  Гамшгийн хэмжээний цас/шуурга, айл өрх бүрт хамаатай
+                  түлш, дулааны шинэ журам = felt_stakes ӨНДӨР (70+);
+                  шалгалтын бүртгэл, амралтын өдөр, дугаарын хязгаарлалт,
+                  ердийн цаг агаар = felt_stakes БАГА (10-30)
   procedural    — хурал, хэлэлцүүлэг, уулзалт, айлчлал, санамж бичиг,
                   төлөвлөгөө, статистик тайлан, ёслол, шагнал
   courts        — олны танил хүний шүүх хурал товлогдсон/хойшилсон/
@@ -1419,6 +1437,10 @@ def is_duplicate_of_recent(client, con, new_title, new_bullets, days=3):
         return False
 
 
+PREFILTER_HOT_KEEP = 8         # top titles summarized per run (was 6; Dec 10
+                               # 2026: ~7 stories/day for 6 posts left 19% of
+                               # posts scored <35, which went viral 3% vs 24%
+                               # for 65+). ~+$5-6/month.
 PREFILTER_COVERED_DAYS = 3     # "already covered" list window
 PREFILTER_COVERED_MAX = 30     # titles shown to the prefilter (~1.5k tokens)
 
@@ -1546,7 +1568,7 @@ def prefilter_titles(client, candidates, covered=()):
     # capped so the wide candidate net doesn't inflate summarization cost,
     # plus a small filler quota for quiet days.
     hot = sorted([x for x in scored if x[3] >= 30],
-                 key=lambda x: x[3], reverse=True)[:6]
+                 key=lambda x: x[3], reverse=True)[:PREFILTER_HOT_KEEP]
     # filler excludes 0-5: that band is "already covered" re-reports
     filler = sorted([x for x in scored if 5 < x[3] < 30],
                     key=lambda x: x[3], reverse=True)[:2]
@@ -2189,9 +2211,23 @@ def run_poster():
     sync_posted_flags_from_log(con)
     _, posted_titles = load_posted_log(days=7)
 
+    # Prime-slot hold: keep the single best story for 21:00 (see constants)
+    held = []
+    if now.hour in PRIME_HOLD_HOURS:
+        top, _m = pick_story_to_post(con, now)
+        if top and (top.get("interest_score") or 0) >= PRIME_HOLD_SCORE:
+            held = [top["url"]]
+            print(f"[poster] holding for {PRIME_HOUR}:00 (score "
+                  f"{top['interest_score']}): {top['title'][:50]}")
+
     story, mode, rejected = None, None, []
-    for _attempt in range(10):
-        story, mode = pick_story_to_post(con, now, exclude=rejected)
+    for _attempt in range(12):
+        story, mode = pick_story_to_post(con, now, exclude=rejected + held)
+        if not story and held:
+            # nothing else eligible — post the held story rather than skip
+            print("[poster] no alternative to the held story; posting it now")
+            held = []
+            story, mode = pick_story_to_post(con, now, exclude=rejected)
         if not story:
             break
         if looks_already_posted(story["title"], posted_titles) or \

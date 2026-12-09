@@ -35,11 +35,12 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 | Weather | `45 6 * * *` | 06:45 daily |
 | Currency | `50 6 * * 1-5` | 06:50 weekdays (rates don't change weekends) |
 | Collector | `15 10,16 * * *` | 10:15, 16:15 daily (was 11:30/16:30; moved so the 11:00 slot gets same-day news) |
-| Poster | `0 1,7,11,15,17,19,21 * * *` | 7 slots/day |
+| Poster | `0 8,11,13,17,19,21 * * *` | 6 slots/day (15:00 dropped Nov 24: it ran between collections and got the weakest stories, median 33) |
 | Insights | `5 9 * * 1` | Mondays 09:05 |
 
 ## Operating strategy (current — audience-first since 2026-11-18)
-- **7 posts/day**, every post also gets a **Reel** (~14 FB actions/day, under the spam limit hit at ~64/day).
+- **6 posts/day**, every post also gets a **Reel** (~12 FB actions/day, under the spam limit hit at ~64/day).
+- **Prime-slot hold**: 21:00 is the strongest slot (median 2,843 vs 382–1,247, Nov 24–Dec 5). At 17:00 and 19:00 the single best pending story is held for 21:00 if it scores ≥65 and another eligible story exists (`PRIME_HOUR`, `PRIME_HOLD_HOURS`, `PRIME_HOLD_SCORE`).
 - **Collect 2×/day** (10:15, 16:15), 7 days/week.
 - **Editorial goal: maximum reach, follows and interactions** — no politics quota. Selection follows what the page's audience responded to in the Aug 27–Nov 17 2026 Facebook data (523 Reels): human drama, confrontation/scandal, smuggling/fraud and personal-money stories win; procedural politics and court-date stories lose. Foreign news dropped unless directly Mongolia-related.
 - **Fresh only**: stories older than 2 days are never posted. **Thread fatigue cap**: ≤2 posts per running story in 4 days unless a breakout (score ≥75). **Short cards**: ≤600 chars, headline ≤80.
@@ -54,6 +55,8 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 - `FIRST_COLLECTION_HOUR = 11` (slots before 11:00 draw on the prior day's batch); `MORNING_FRESH_HOUR = 9` (legacy, unused)
 - `MAX_QUEUE_AGE_DAYS = 5` (housekeeping delete of stale unposted rows); `MAX_POST_AGE_DAYS = 2` (freshness gate in `pick_story_to_post`)
 - `THREAD_WINDOW_DAYS = 4`, `THREAD_MAX_POSTS = 2`, `THREAD_BREAKOUT_SCORE = 75`
+- `PRIME_HOUR = 21`, `PRIME_HOLD_HOURS = (17, 19)`, `PRIME_HOLD_SCORE = 65`
+- `PREFILTER_HOT_KEEP = 8` (was 6 until Dec 10 2026)
 - `TITLE_MAX_CHARS = 80`, `BULLET_MAX_CHARS = 110`, `WHY_MAX_CHARS = 120`, `CARD_MAX_CHARS = 600`
 - `TOPIC_ADJ` (see Scoring), `HEADLINE_BONUS = 5` + `HEADLINE_BONUS_RE`
 - `COMMENT_PROMPT_MIN_SCORE = 55`, `COMMENT_PROMPT_SKIP_TOPICS = {"human_drama"}`
@@ -67,7 +70,7 @@ Also table `seen(url)` for dedup of already-processed URLs, plus `fetch_attempts
 ## Collector pipeline (`run_collector`)
 1. `collect_candidates(con)` → all sources → list of `(src_dict, title, url)`, capped at 40 by source-balanced round-robin (one candidate per source per round).
 2. **mark ALL candidates seen BEFORE prefilter** (critical: else rejected titles return every run, waste tokens, block per-source quota).
-3. `prefilter_titles(client, candidates, covered=recent_covered_titles(con))` → ONE batch Claude call rating each title 0–100 for audience pull (reach/shares/comments/follows). The prompt also lists the last ≤30 queued/posted titles (3 days): a title that only re-reports one of them (same event, same facts) scores 0–5 and never reaches the summary call; a genuine new development is scored normally. Filler slots exclude 0–5. Thread cap stays at 2 posts/story — the user decided 3 is too many. Keeps **top 6 hot (score ≥30) + 2 filler (<30)**. Returns `(src,title,url,pol_guess)` tuples. On parse error, wrong-length output, or any prefilter exception, the deterministic fallback keeps a source-balanced ≤8 candidates instead of all 40. (This is the main cost gate.)
+3. `prefilter_titles(client, candidates, covered=recent_covered_titles(con))` → ONE batch Claude call rating each title 0–100 for audience pull (reach/shares/comments/follows). The prompt also lists the last ≤30 queued/posted titles (3 days): a title that only re-reports one of them (same event, same facts) scores 0–5 and never reaches the summary call; a genuine new development is scored normally. Filler slots exclude 0–5. Thread cap stays at 2 posts/story — the user decided 3 is too many. Keeps **top 8 hot (score ≥30, `PREFILTER_HOT_KEEP`) + 2 filler (6–29)**; raised from 6 on Dec 10 2026 because ~7 stories/day for 6 posts forced low scorers onto the page. Returns `(src,title,url,pol_guess)` tuples. On parse error, wrong-length output, or any prefilter exception, the deterministic fallback keeps a source-balanced ≤8 candidates instead of all 40. (This is the main cost gate.)
 4. For survivors: `fetch_article_text(url, selector, use_proxy)` → returns `(text, image_url)` where image_url is og:image/twitter:image. Transient fetch failures (exception, empty text, or `<MIN_ARTICLE_CHARS`) use `fetch_attempts` for bounded cross-run retry: maximum 3 attempts or 2 days from the first failure. Only failed survivors are temporarily removed from `seen`; rejected prefilter titles remain seen.
 5. `cluster_candidates` groups same-event articles; `synthesize_cluster` merges multi-source into one summary.
 6. `summarize` (single) or synth (multi) → JSON via `_parse_json_lenient`. Both share `OUTPUT_SCHEMA` + `SCORING_RULES` (formatted by `_prompt_kwargs()`, incl. today's date rule). Fields: `title (≤80), category, bullets[3] (≤110 each), why (≤120), full_text, hashtags[3], newsworthy, topic, felt_stakes, conflict, novelty (0-100), mongolia_related(bool), block(bool)`. **max_tokens=8000** (Opus thinking counts against it; was 2200 on Sonnet). `hashtags` = 3 story-specific Mongolian tags (no `#`, no spaces); sanitized by `_clean_hashtags` at collect time and stored in the `hashtags` column.
@@ -86,7 +89,8 @@ Interest score (`compute_interest`):
 ```
 interest = clamp(round(0.45*felt_stakes + 0.35*conflict + 0.20*novelty)
                  + TOPIC_ADJ[topic] + (5 if HEADLINE_BONUS_RE matches title) + (3 if multi-source), 0, 100)
-TOPIC_ADJ = human_drama +10, confrontation +8, fraud +8, money +6, practical 0, other 0, procedural -10, courts -15
+TOPIC_ADJ = human_drama +14, confrontation +8, fraud +8, money +8, practical -3, other -5, procedural -10, courts -15
+(Dec 10 2026 retune from 109 Reels: human drama 36% viral, money 25%, confrontation 9%, practical 7%, other 0%; was +10/+8/+8/+6/0/0/-10/-15. The practical definition now says disaster-level warnings and household-wide fuel/heating rules = high felt_stakes, routine schedules = low.)
 ```
 Hit rates behind the adjustments (Reels >10k views, Aug 27–Nov 17): human drama 27%, confrontation 22%, fraud 20%, money 18%, practical 13%, other 9%, procedural 5%, courts 3%. Headline bonus words (pension/elderly/children/"эхлэн"): 39% hit vs 11%. Re-check monthly with `insights`.
 
@@ -152,7 +156,7 @@ Repairs truncation: strips ```json fences; if invalid, trims to last `}`; else c
 - **Currency**: old.mongolbank.mn dead → use monxansh mirror.
 - **Rewording dedup miss**: the dedup free-exit floor must stay ≤0.12 and the Stage-2 AI check must include bullets (both sides) with the "rewordings/updated tallies = same event" prompt — titles-only + 0.18 floor let the same event post 2-3× (e.g. 2026-07-20 Naadam casualty roundup posted 3× in one day). The ≥0.60 auto-dup gate must NOT be lowered (Trump/Macron greeting pair sits at 0.56 and is genuinely distinct).
 
-## Cost (per collect run, history): 38¢ → 31¢ (cheap dedup) → 21¢ (title prefilter) → Opus 5.5 since Sept 2026 (actual per-run cost printed by the `[usage]` line; the Nov 2026 audience prompt + rare card-shorten call add roughly 1–2¢). Tighter quota (6 hot+2 filler) + 2×/day keeps it low. Weather & currency = $0 (no AI). Prompt caching evaluated = not worth it (unique article text dominates, small cacheable portion).
+## Cost (per collect run, history): 38¢ → 31¢ (cheap dedup) → 21¢ (title prefilter) → Opus 5.5 since Sept 2026 (actual per-run cost printed by the `[usage]` line; the Nov 2026 audience prompt + rare card-shorten call add roughly 1–2¢). Quota (8 hot + 2 filler since Dec 10 2026, ~+$5–6/month vs 6+2) + 2×/day keeps it bounded. Weather & currency = $0 (no AI). Prompt caching evaluated = not worth it (unique article text dominates, small cacheable portion).
 
 ## Known harmless git warnings (Windows)
 - `cd ish\ish` error (already in folder — skip redundant cd).

@@ -31,8 +31,12 @@ list.
   −0.09 → ≥+0.20; follow-ups 35% → ≤15%; 11:00 slot median 176 → ≥450.
   Re-check at week 2 with `insights` + the Facebook export. Don't retune
   weights before week 2 unless something is broken.
-- Deferred to after the week-2 check: holding ≥75-score stories for the
-  19:00/21:00 slots (plan item 10).
+- **Dec 10 2026 review** (insights, Reels aged ≥48h): median views 324 →
+  685, viral (>10k) 6.1% → 11.9%, watch 5.9 → 7.4 s, follow-ups 39% → 7%,
+  score–views correlation +0.34. Changes shipped: prefilter keeps 8 hot
+  (was 6), topic weights retuned (human_drama +14, money +8, practical −3,
+  other −5), prime-slot hold (best ≥65 story saved for 21:00). Poster is
+  `0 8,11,13,17,19,21` (6/day). Next review ~2 weeks after Dec 10.
 
 ## Operating loop (when the user does ask for work)
 1. User gives a goal.

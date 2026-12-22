@@ -19,6 +19,16 @@ def diag():
         except Exception as e: print("DIAG_FAIL", u, repr(e)[:300])
 
 def run():
+    con = A.db_init()
+    c = A.collect_candidates(con)
+    src = [x for x in A.SOURCES if x["name"] == "MONTSAME"][0]
+    f = A.feedparser.parse(A.fetch_html(src["rss"]).content)
+    print("DIAG", len(f.entries), json.dumps([[e.get("title"), e.get("link"), e.get("published"), [t.get("term") for t in e.get("tags", [])]] for e in f.entries[:20]], ensure_ascii=False))
+    for s_, t, u in [x for x in c if x[0]["name"] == "MONTSAME"][:4]:
+        r = A.fetch_html(u); soup = A.BeautifulSoup(r.text, "html.parser")
+        txt, img = A.fetch_article_text(u, s_["article_selector"])
+        print("DIAG", json.dumps({"t": t, "u": u, "len": len(txt), "img": img, "text": txt[:1500], "tail": txt[-500:], "sel": {q: len(soup.select(q)) for q in ("div.article-content", "div.content", "article", "main", "[class*=prose]", "[class*=content]")}, "cls": [" ".join(x.get("class", []))[:90] for x in soup.select("main div")[:40]]}, ensure_ascii=False))
+    return
     diag()
     con = A.db_init()
     cands = A.collect_candidates(con)

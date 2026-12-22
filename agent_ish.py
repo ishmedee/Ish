@@ -81,24 +81,10 @@ SOURCES = [
         "article_selector": "div.news_body, div.content, article",
     },
     {
+        # Site rebuilt mid-Nov 2026: category pages load their lists by
+        # script, so there are no links to scrape. The RSS feed has them all.
         "name": "MONTSAME",
-        "listing": "https://montsame.mn/mn/more/8",   # МОНГОЛЫН МЭДЭЭ
-        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
-        "base_url": "https://montsame.mn",
-        "article_selector": "div.article-content, div.content, article",
-    },
-    {
-        "name": "MONTSAME-pol",
-        "listing": "https://montsame.mn/mn/more/18",  # УЛС ТӨР (politics)
-        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
-        "base_url": "https://montsame.mn",
-        "article_selector": "div.article-content, div.content, article",
-    },
-    {
-        "name": "MONTSAME-eco",
-        "listing": "https://montsame.mn/mn/more/10",  # ЭДИЙН ЗАСАГ
-        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
-        "base_url": "https://montsame.mn",
+        "rss": "https://montsame.mn/mn/rss.xml",
         "article_selector": "div.article-content, div.content, article",
     },
     {
@@ -179,7 +165,7 @@ SOURCE_MAX = {
     "ikon.mn": 12,   # hit the old cap of 6 on every run in Dec 2026
     "zarig.mn-pol": 8, "zarig.mn-soc": 8,
     "eguur.mn-pol": 8, "eguur.mn-soc": 8,
-    "MONTSAME": 3, "MONTSAME-pol": 3, "MONTSAME-eco": 2,
+    "MONTSAME": 6,
     "tovch.mn-pol": 3, "tovch.mn-soc": 3,
 }
 
@@ -221,10 +207,10 @@ THREAD_WINDOW_DAYS = 4
 THREAD_MAX_POSTS = 2
 THREAD_BREAKOUT_SCORE = 75
 # Sonnet 5.6 rates the same stories higher than Opus 5.5 did (measured on
-# identical articles, Dec 22 2026). Shifting its scores back keeps every
+# 14 identical articles, Dec 22 2026). Shifting its scores back keeps every
 # cut-off (65 hold, 75 breakout, 55 comment prompt) and the insights score
 # bands meaning the same thing. Re-measure whenever MODEL changes.
-MODEL_SCORE_OFFSET = -9
+MODEL_SCORE_OFFSET = -6
 SOURCE_SILENT_DAYS = 2   # warn when an outlet yields nothing this long
 
 # ── Prime-slot hold ───────────────────────────────────────────

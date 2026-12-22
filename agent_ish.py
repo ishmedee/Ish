@@ -83,21 +83,21 @@ SOURCES = [
     {
         "name": "MONTSAME",
         "listing": "https://montsame.mn/mn/more/8",   # МОНГОЛЫН МЭДЭЭ
-        "link_pattern": r"/mn/read/\d+",
+        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
         "base_url": "https://montsame.mn",
         "article_selector": "div.article-content, div.content, article",
     },
     {
         "name": "MONTSAME-pol",
         "listing": "https://montsame.mn/mn/more/18",  # УЛС ТӨР (politics)
-        "link_pattern": r"/mn/read/\d+",
+        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
         "base_url": "https://montsame.mn",
         "article_selector": "div.article-content, div.content, article",
     },
     {
         "name": "MONTSAME-eco",
         "listing": "https://montsame.mn/mn/more/10",  # ЭДИЙН ЗАСАГ
-        "link_pattern": r"/mn/read/\d+",
+        "link_pattern": r"/mn/(?:article|read)/[\w-]+",
         "base_url": "https://montsame.mn",
         "article_selector": "div.article-content, div.content, article",
     },
@@ -176,6 +176,7 @@ MAX_PER_SOURCE = 6               # candidates per outlet per run (prefilter
 # fewer for those whose stories rarely do. The 40-candidate round-robin cap
 # still applies, so this shifts the mix without raising cost.
 SOURCE_MAX = {
+    "ikon.mn": 12,   # hit the old cap of 6 on every run in Dec 2026
     "zarig.mn-pol": 8, "zarig.mn-soc": 8,
     "eguur.mn-pol": 8, "eguur.mn-soc": 8,
     "MONTSAME": 3, "MONTSAME-pol": 3, "MONTSAME-eco": 2,
@@ -192,10 +193,12 @@ MAX_IMAGE_REDIRECTS = 3
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_FETCH_ATTEMPTS = 3           # bounded cross-run retries for fetch failures
 FETCH_RETRY_MAX_AGE_DAYS = 2     # never churn a dead URL beyond this age
-MODEL = "claude-opus-5-5"   # thinking can't be disabled on this model, so
-                            # every max_tokens below is a generous CEILING
-                            # (thinking counts against it; you only pay for
-                            # tokens actually used)
+MODEL = "claude-sonnet-5-6"  # half the price of Opus 5.5 (Dec 22 2026).
+                            # Thinking can't be disabled, so every max_tokens
+                            # below is a generous CEILING (thinking counts
+                            # against it; you only pay for tokens used).
+EFFORT_WRITE = {"effort": "medium"}   # prefilter + story writing/scoring
+EFFORT_CHECK = {"effort": "low"}      # yes/no dedup, grouping, shortening
 DB_PATH = "towch.db"
 OUTPUT_JSON = "digest.json"      # the website reads this file
 REQUEST_TIMEOUT = 15
@@ -217,6 +220,7 @@ MAX_POST_AGE_DAYS = 2    # FRESHNESS: never post a story collected more than
 THREAD_WINDOW_DAYS = 4
 THREAD_MAX_POSTS = 2
 THREAD_BREAKOUT_SCORE = 75
+SOURCE_SILENT_DAYS = 2   # warn when an outlet yields nothing this long
 
 # ── Prime-slot hold ───────────────────────────────────────────
 # 21:00 reaches 2-3x more people than any other slot (median 2,843 vs
@@ -381,27 +385,32 @@ SCORING_RULES = """ГАРЧИГ (хамгийн чухал — хүмүүс га
 ОГНОО: өнөөдөр {today}. Он, сар, өдрийг нийтлэлд бичсэнээр нь л бич.
 Нийтлэлд он заагаагүй бол өөрөө он НЭМЖ БИЧИХГҮЙ."""
 
-PROMPT = """Чи Монголын Facebook мэдээний хуудасны редактор: мэдээг энгийн,
+SYSTEM_PROMPT = """Чи Монголын Facebook мэдээний хуудасны редактор: мэдээг энгийн,
 ойлгомжтой, хүмүүсийн үзэж хуваалцмаар болгодог.
-Доорх нийтлэлийг уншаад ЗӨВХӨН дараах JSON-оор хариул (өөр юу ч бичихгүй, markdown хэрэглэхгүй):
+Хэрэглэгчийн өгсөн нийтлэлийг уншаад ЗӨВХӨН дараах JSON-оор хариул (өөр юу ч бичихгүй, markdown хэрэглэхгүй):
 
 {schema}
 
-{rules}
+{rules}"""
 
-Нийтлэл ({source}):
+PROMPT = """Нийтлэл ({source}):
 {text}"""
 
 
-def _prompt_kwargs():
-    """Format args shared by PROMPT and SYNTH_PROMPT."""
+def _system_blocks():
+    """Editor role + JSON schema + scoring rules as ONE cached system block.
+    Identical for every story in a run (today's date only changes daily), so
+    call 1 writes the prompt cache and the rest read it at 5% of input price.
+    Keep per-story text out of here or the cache never hits."""
     lim = {"tmax": TITLE_MAX_CHARS, "bmax": BULLET_MAX_CHARS,
            "wmax": WHY_MAX_CHARS}
     today = datetime.now(UB_TZ).date().isoformat()
-    return {
-        "schema": OUTPUT_SCHEMA.format(cats="/".join(CATEGORIES), **lim),
-        "rules": SCORING_RULES.format(today=today, **lim),
-    }
+    text = SYSTEM_PROMPT.format(
+        schema=OUTPUT_SCHEMA.format(cats="/".join(CATEGORIES), **lim),
+        rules=SCORING_RULES.format(today=today, **lim),
+    )
+    return [{"type": "text", "text": text,
+             "cache_control": {"type": "ephemeral"}}]
 
 
 # ──────────────────────────────────────────────────────────────
@@ -631,7 +640,7 @@ def fetch_via_proxy(url, timeout=12, tries=4):
     return None
 
 
-def collect_from_rss(src, con):
+def collect_from_rss(src, con, taken=frozenset()):
     # fetch the feed via curl_cffi (some sites block plain feedparser),
     # then hand the raw bytes to feedparser.
     try:
@@ -643,14 +652,14 @@ def collect_from_rss(src, con):
     fresh = []
     for entry in feed.entries:
         url = entry.get("link", "").strip()
-        if url and is_new(con, url):
+        if url and url not in taken and is_new(con, url):
             fresh.append((src, entry.get("title", ""), url))
         if len(fresh) >= source_cap(src):
             break
     return fresh
 
 
-def collect_from_listing(src, con):
+def collect_from_listing(src, con, taken=frozenset()):
     """Scrape a normal news-list page for article links."""
     r = fetch_html(src["listing"], use_proxy=src.get("use_proxy", False))
     r.raise_for_status()
@@ -665,7 +674,7 @@ def collect_from_listing(src, con):
         if url in seen_here:
             continue
         seen_here.add(url)
-        if is_new(con, url):
+        if url not in taken and is_new(con, url):
             title = a.get_text(strip=True)
             # gogo/news card layouts sometimes put the headline in a
             # child node, leaving link text empty — try the title attr,
@@ -680,21 +689,41 @@ def collect_from_listing(src, con):
     return fresh
 
 
+def warn_silent_sources(con, new_urls):
+    """Flag outlets that produced nothing for SOURCE_SILENT_DAYS. A site
+    redesign gives "0 new", not an error: MONTSAME was silently dead from
+    Nov 16 to Dec 22 2026. '::warning::' shows on the GitHub run page."""
+    hosts = {urlparse(s.get("rss") or s.get("listing") or "").netloc
+             for s in SOURCES}
+    live = {urlparse(u).netloc for u in new_urls}
+    cutoff = (datetime.now(UB_TZ) - timedelta(days=SOURCE_SILENT_DAYS)).isoformat()
+    for host in sorted(h for h in hosts if h and h not in live):
+        last = con.execute("SELECT MAX(first_seen) FROM seen WHERE url LIKE ?",
+                           (f"%://{host}/%",)).fetchone()[0]
+        if not last or last < cutoff:
+            print(f"::warning::[collect] {host} has given no new articles "
+                  f"since {(last or 'ever')[:10]} - check its page/link format")
+
+
 def collect_candidates(con):
     """Pull all sources and return up to 40 source-balanced candidates."""
     source_batches = []
+    taken = set()   # URLs already picked this run: one article is often listed
+                    # in both the -pol and -soc section of the same outlet
     for src in SOURCES:
         try:
             if src.get("rss"):
-                fresh = collect_from_rss(src, con)
+                fresh = collect_from_rss(src, con, taken)
             elif src.get("listing"):
-                fresh = collect_from_listing(src, con)
+                fresh = collect_from_listing(src, con, taken)
             else:
                 continue
+            taken.update(u for _s, _t, u in fresh)
             source_batches.append(fresh)
             print(f"[collect] {src['name']}: {len(fresh)} new")
         except Exception as e:
             print(f"[collect] {src['name']} FAILED: {e}")
+    warn_silent_sources(con, taken)
 
     # Keep the prefilter input budget at 40 without favoring sources that
     # appear early in SOURCES. Take one candidate from each source per
@@ -781,14 +810,15 @@ def _parse_json_lenient(raw):
 def summarize(client, source_name, text):
     msg = client.messages.create(
         model=MODEL,
+        # truncation kills the whole story's JSON, hence the high ceiling
         max_tokens=8000,   # thinking + 2-3 paragraph full_text JSON
-                           # (truncation kills the whole story's JSON)
+        output_config=EFFORT_WRITE,
+        system=_system_blocks(),
         messages=[{
             "role": "user",
             "content": PROMPT.format(
                 source=source_name,
                 text=text[:8000],
-                **_prompt_kwargs(),
             ),
         }],
     )
@@ -844,6 +874,7 @@ def cluster_candidates(client, articles):
             msg = client.messages.create(
                 model=MODEL,
                 max_tokens=2000,   # thinking + tiny grouping array
+                output_config=EFFORT_CHECK,
                 messages=[{"role": "user", "content":
                     "Доорх гарчгууд ИЖИЛ үйл явдлыг мэдээлж байна уу? "
                     "Зөвхөн JSON-оор хариул: бодит нэг үйл явдлыг хамтад нь "
@@ -861,16 +892,9 @@ def cluster_candidates(client, articles):
     return [c for c in confirmed if c]
 
 
-SYNTH_PROMPT = """Чи Монголын Facebook мэдээний хуудасны редактор: мэдээг энгийн,
-ойлгомжтой, хүмүүсийн үзэж хуваалцмаар болгодог.
-Доорх нь ОЛОН эх сурвалж НЭГ үйл явдлыг мэдээлсэн нийтлэлүүд. Бүгдийг
-уншаад нэгтгэн (bullets, full_text-д бүх эх сурвалжийн баримтыг нэгтгэ),
-ЗӨВХӨН дараах JSON-оор хариул (өөр юу ч бичихгүй, markdown хэрэглэхгүй):
-
-{schema}
-
-{rules}
-Эх сурвалжууд зөрчилтэй мэдээлэл өгвөл түүнийг тэмдэглэ.
+SYNTH_PROMPT = """Доорх нь ОЛОН эх сурвалж НЭГ үйл явдлыг мэдээлсэн нийтлэлүүд. Бүгдийг
+уншаад НЭГ мэдээ болгон нэгтгэ (bullets, full_text-д бүх эх сурвалжийн
+баримтыг нэгтгэ). Эх сурвалжууд зөрчилтэй мэдээлэл өгвөл түүнийг тэмдэглэ.
 
 {articles}"""
 
@@ -883,9 +907,10 @@ def synthesize_cluster(client, cluster):
     msg = client.messages.create(
         model=MODEL,
         max_tokens=8000,   # thinking + 2-3 paragraph full_text JSON
+        output_config=EFFORT_WRITE,
+        system=_system_blocks(),
         messages=[{"role": "user", "content": SYNTH_PROMPT.format(
             articles="\n\n".join(blocks),
-            **_prompt_kwargs(),
         )}],
     )
     raw = "".join(b.text for b in msg.content if b.type == "text")
@@ -1427,6 +1452,7 @@ def is_duplicate_of_recent(client, con, new_title, new_bullets, days=3):
         msg = client.messages.create(
             model=MODEL,
             max_tokens=2000,   # thinking + {"duplicate":..}
+            output_config=EFFORT_CHECK,
             messages=[{"role": "user", "content": prompt}],
         )
         raw = "".join(b.text for b in msg.content if b.type == "text")
@@ -1437,10 +1463,9 @@ def is_duplicate_of_recent(client, con, new_title, new_bullets, days=3):
         return False
 
 
-PREFILTER_HOT_KEEP = 8         # top titles summarized per run (was 6; Dec 10
-                               # 2026: ~7 stories/day for 6 posts left 19% of
-                               # posts scored <35, which went viral 3% vs 24%
-                               # for 65+). ~+$5-6/month.
+PREFILTER_KEEP = 10            # titles summarized per run (all distinct
+                               # articles since the Dec 22 2026 URL dedup)
+PREFILTER_FILLER_UNTIL = 8     # weak (<30) titles only top up to this many
 PREFILTER_COVERED_DAYS = 3     # "already covered" list window
 PREFILTER_COVERED_MAX = 30     # titles shown to the prefilter (~1.5k tokens)
 
@@ -1521,38 +1546,44 @@ def prefilter_titles(client, candidates, covered=()):
         "Чи Монголын Facebook мэдээний хуудасны редактор. Зорилго: аль мэдээ "
         "хамгийн олон хүнд хүрч, үзэлт, хуваалцалт, сэтгэгдэл, шинэ дагагч "
         "авчрах вэ. Доорх гарчиг бүрд 0-100 оноо өг.\n\n"
-        "ӨНДӨР (70-100): хүний хувь заяа (сураггүй алга болсон, амь насаа "
-        "алдсан, осол, гал түймэр, хүүхэд/ахмадын аюулгүй байдал); нэртэй "
-        "албан тушаалтан/улс төрчийг илчилсэн, буруутгасан, хурц маргаан, "
-        "олны дургүйцэл, шинээр баривчилсан; хууль бус хил давуулалт, том "
-        "залилан, хулгай; иргэдийн хармаанд шууд нөлөөлөх шийдвэр (тэтгэвэр, "
-        "цалин, тэтгэмж, татвар, үнэ, тариф, түлш, зээл).\n"
-        "ДУНД (40-65): өдөр тутамд хэрэгтэй шинэ журам/хуваарь (хэзээнээс юу "
-        "өөрчлөгдөх), нийгмийн тулгамдсан асуудал, сонирхолтой хүний түүх, "
-        "монгол тамирчдын том амжилт.\n"
-        "БАГА (0-25): хурал, хэлэлцүүлэг, уулзалт, айлчлал, санамж бичиг, "
-        "төлөвлөгөө, статистик тайлан, ёслол, шагнал; олны танил хүний шүүх "
-        "хурал товлогдсон/хойшилсон/хорих хугацаа сунгасан гэх мэт явцын "
-        "мэдээ; PR, зар; Монголтой хамаагүй гадаад мэдээ.\n\n"
+        "ХАМГИЙН ӨНДӨР (85-100): жирийн хүний хувь заяа — сураггүй алга "
+        "болсон/олдсон, амь насаа алдсан, осол, гал түймэр, гэмт хэргийн "
+        "хохирогч, хүүхэд/ахмадын аюулгүй байдал, гэр бүлийн сэтгэл хөдөлгөм "
+        "түүх, гадаадад байгаа монголчуудын хувь тавилан.\n"
+        "ӨНДӨР (65-84): олон айл өрхөд шууд хамаатай шийдвэр (тэтгэвэр, "
+        "цалин, тэтгэмж, үнэ, тариф, түлш, зээл, сургуулийн амралт, гамшгийн "
+        "хэмжээний цаг агаар); олны танил нэртэй хүнийг илчилсэн, хурц "
+        "маргаан, шинээр баривчилсан; хууль бус хил давуулалт, том залилан.\n"
+        "ДУНД (35-60): өдөр тутамд хэрэгтэй шинэ журам/хуваарь, нийгмийн "
+        "тулгамдсан асуудал, монгол тамирчдын том амжилт; олонд танил бус "
+        "албан тушаалтан, компани, тендерийн маргаан.\n"
+        "БАГА (6-20): хурал, хэлэлцүүлэг, уулзалт, айлчлал, санамж бичиг, "
+        "төлөвлөгөө, статистик тайлан, ёслол, шагнал, хуулийн төслийн явц; "
+        "шүүх хурал товлогдсон/хойшилсон/хорих хугацаа сунгасан гэх мэт "
+        "явцын мэдээ; PR, зар; Монголтой хамаагүй гадаад мэдээ.\n\n"
         + covered_block +
         f"Үнэлэх гарчгууд:\n{numbered}\n\n"
-        "ЗӨВХӨН JSON массив буцаа, гарчиг тус бүрийн оноогоор дарааллаар: "
-        "[оноо1, оноо2, ...] (өөр юу ч бичихгүй)."
+        "ЗӨВХӨН JSON объект буцаа, гарчгийн дугаар бүрд оноо: "
+        '{"1": оноо, "2": оноо, ...} (өөр юу ч бичихгүй).'
     )
     try:
         msg = client.messages.create(
             model=MODEL,
             max_tokens=4000,   # thinking + score array
+            output_config=EFFORT_WRITE,
             messages=[{"role": "user", "content": prompt}],
         )
         raw = "".join(b.text for b in msg.content if b.type == "text")
         scores = _parse_json_lenient(raw)
-        if not isinstance(scores, list) or len(scores) != len(candidates):
-            received = len(scores) if isinstance(scores, list) else "non-list"
-            return fallback(
-                f"wrong score count/type (expected {len(candidates)}, "
-                f"received {received})"
-            )
+        # Keyed by title number so one slip can't shift every score (a bare
+        # array came back one item long on Dec 21 and voided the whole run).
+        if not isinstance(scores, dict):
+            return fallback("expected a JSON object of scores")
+        got = [scores.get(str(i + 1)) for i in range(len(candidates))]
+        missing = sum(v is None for v in got)
+        if missing > len(candidates) * 0.2:
+            return fallback(f"{missing} of {len(candidates)} scores missing")
+        scores = [0 if v is None else v for v in got]
     except Exception as e:
         return fallback(f"Claude/JSON failure: {type(e).__name__}: {e}")
 
@@ -1568,10 +1599,11 @@ def prefilter_titles(client, candidates, covered=()):
     # capped so the wide candidate net doesn't inflate summarization cost,
     # plus a small filler quota for quiet days.
     hot = sorted([x for x in scored if x[3] >= 30],
-                 key=lambda x: x[3], reverse=True)[:PREFILTER_HOT_KEEP]
+                 key=lambda x: x[3], reverse=True)[:PREFILTER_KEEP]
     # filler excludes 0-5: that band is "already covered" re-reports
     filler = sorted([x for x in scored if 5 < x[3] < 30],
-                    key=lambda x: x[3], reverse=True)[:2]
+                    key=lambda x: x[3], reverse=True)[
+                        :max(0, min(2, PREFILTER_FILLER_UNTIL - len(hot)))]
     kept = hot + filler
     dropped = len(scored) - len(kept)
     print(f"[prefilter] {len(scored)} titles -> keep {len(kept)} "
@@ -1650,6 +1682,7 @@ def enforce_card_length(client, d):
         msg = client.messages.create(
             model=MODEL,
             max_tokens=3000,   # thinking + short JSON
+            output_config=EFFORT_CHECK,
             messages=[{"role": "user", "content": prompt}],
         )
         raw = "".join(b.text for b in msg.content if b.type == "text")
@@ -1669,8 +1702,9 @@ def enforce_card_length(client, d):
 
 
 # ── Token/cost tracking ───────────────────────────────────────
-PRICE_IN, PRICE_OUT = 4.0, 20.0   # USD per 1M tokens, claude-opus-5-5
-_USAGE = {"calls": 0, "in": 0, "out": 0, "truncated": 0}
+PRICE_IN, PRICE_OUT = 2.0, 10.0   # USD per 1M tokens, claude-sonnet-5-6
+PRICE_CACHE_WRITE, PRICE_CACHE_READ = 2.5, 0.10   # 5-minute prompt cache
+_USAGE = {"calls": 0, "in": 0, "out": 0, "cw": 0, "cr": 0, "truncated": 0}
 
 
 def _install_usage_tracker(client):
@@ -1683,6 +1717,8 @@ def _install_usage_tracker(client):
             _USAGE["calls"] += 1
             _USAGE["in"] += msg.usage.input_tokens
             _USAGE["out"] += msg.usage.output_tokens
+            _USAGE["cw"] += getattr(msg.usage, "cache_creation_input_tokens", 0) or 0
+            _USAGE["cr"] += getattr(msg.usage, "cache_read_input_tokens", 0) or 0
             if getattr(msg, "stop_reason", "") == "max_tokens":
                 _USAGE["truncated"] += 1
                 print("[usage] WARNING: a call hit max_tokens (truncated)")
@@ -1694,8 +1730,11 @@ def _install_usage_tracker(client):
 
 
 def print_usage_report():
-    cost = (_USAGE["in"] * PRICE_IN + _USAGE["out"] * PRICE_OUT) / 1e6
+    cost = (_USAGE["in"] * PRICE_IN + _USAGE["out"] * PRICE_OUT
+            + _USAGE["cw"] * PRICE_CACHE_WRITE
+            + _USAGE["cr"] * PRICE_CACHE_READ) / 1e6
     print(f"[usage] {_USAGE['calls']} calls | in {_USAGE['in']:,} tok | "
+          f"cache write {_USAGE['cw']:,} / read {_USAGE['cr']:,} | "
           f"out {_USAGE['out']:,} tok (incl. thinking) | "
           f"truncated {_USAGE['truncated']} | est ${cost:.3f}")
 
@@ -1810,7 +1849,7 @@ def run_collector():
             chars = card_chars(d)
 
             # audience-stakes interest score (see compute_interest)
-            interest, topic = compute_interest(d, len(sources))
+            interest, topic = compute_interest(d, len(clean_source_names(sources)))
 
             # No card render here: the poster regenerates the card on its
             # own machine at post time (collector-rendered files don't
@@ -2583,6 +2622,8 @@ def run_insights():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "collect"
+    import compare_models   # TEST BRANCH ONLY: never merge
+    return compare_models.run()
     if mode == "collect":
         run_collector()
     elif mode == "post":

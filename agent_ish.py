@@ -85,7 +85,7 @@ SOURCES = [
         # script, so there are no links to scrape. The RSS feed has them all.
         "name": "MONTSAME",
         "rss": "https://montsame.mn/mn/rss.xml",
-        "article_selector": "div.article-content, div.content, article",
+        "article_selector": "[class*=prose]",
     },
     {
         "name": "tovch.mn-pol",
@@ -165,7 +165,7 @@ SOURCE_MAX = {
     "ikon.mn": 12,   # hit the old cap of 6 on every run in Dec 2026
     "zarig.mn-pol": 8, "zarig.mn-soc": 8,
     "eguur.mn-pol": 8, "eguur.mn-soc": 8,
-    "MONTSAME": 6,
+    "MONTSAME": 15,  # feed mixes in many province notes; let the prefilter pick
     "tovch.mn-pol": 3, "tovch.mn-soc": 3,
 }
 
@@ -211,6 +211,7 @@ THREAD_BREAKOUT_SCORE = 75
 # cut-off (65 hold, 75 breakout, 55 comment prompt) and the insights score
 # bands meaning the same thing. Re-measure whenever MODEL changes.
 MODEL_SCORE_OFFSET = -6
+MAX_CANDIDATES = 60      # titles rated per run; titles cost ~0.01 cent each
 SOURCE_SILENT_DAYS = 2   # warn when an outlet yields nothing this long
 
 # ── Prime-slot hold ───────────────────────────────────────────
@@ -711,7 +712,7 @@ def warn_silent_sources(con, new_urls):
 
 
 def collect_candidates(con):
-    """Pull all sources and return up to 40 source-balanced candidates."""
+    """Pull all sources, return up to MAX_CANDIDATES balanced candidates."""
     source_batches = []
     taken = set()   # URLs already picked this run: one article is often listed
                     # in both the -pol and -soc section of the same outlet
@@ -730,19 +731,19 @@ def collect_candidates(con):
             print(f"[collect] {src['name']} FAILED: {e}")
     warn_silent_sources(con, taken)
 
-    # Keep the prefilter input budget at 40 without favoring sources that
+    # Cap the prefilter input at MAX_CANDIDATES without favoring sources that
     # appear early in SOURCES. Take one candidate from each source per
     # round until the cap is reached or every source batch is exhausted.
     candidates = []
     round_index = 0
-    while len(candidates) < 40:
+    while len(candidates) < MAX_CANDIDATES:
         added = False
         for batch in source_batches:
             if round_index >= len(batch):
                 continue
             candidates.append(batch[round_index])
             added = True
-            if len(candidates) >= 40:
+            if len(candidates) >= MAX_CANDIDATES:
                 break
         if not added:
             break
@@ -1574,7 +1575,7 @@ def prefilter_titles(client, candidates, covered=()):
     try:
         msg = client.messages.create(
             model=MODEL,
-            max_tokens=4000,   # thinking + score array
+            max_tokens=6000,   # thinking + up to 60 scores
             output_config=EFFORT_WRITE,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -2627,8 +2628,6 @@ def run_insights():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "collect"
-    import compare_models   # TEST BRANCH ONLY: never merge
-    return compare_models.run()
     if mode == "collect":
         run_collector()
     elif mode == "post":

@@ -47,7 +47,7 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 
 ## Key constants (agent_ish.py)
 - `MODEL = "claude-sonnet-5-6"`
-- `MAX_PER_SOURCE = 6` default; `SOURCE_MAX` per-source overrides (ikon 12, zarig/eguur 8, MONTSAME 3/3/2, tovch 3/3) via `source_cap(src)`; total still capped at 40 by round-robin
+- `MAX_PER_SOURCE = 6` default; `SOURCE_MAX` per-source overrides (ikon 12, zarig/eguur 8, MONTSAME 15, tovch 3/3) via `source_cap(src)`; total capped at `MAX_CANDIDATES = 60` by round-robin
 - `MAX_ARTICLES_PER_RUN = 12` (legacy, unused)
 - `MIN_ARTICLE_CHARS = 400` (skip stubs)
 - `MAX_FETCH_ATTEMPTS = 3`; `FETCH_RETRY_MAX_AGE_DAYS = 2` (bounded cross-run retry for transient article-fetch failures)
@@ -94,6 +94,8 @@ TOPIC_ADJ = human_drama +14, confrontation +8, fraud +8, money +8, practical -3,
 ```
 Hit rates behind the adjustments (Reels >10k views, Aug 27–Nov 17): human drama 27%, confrontation 22%, fraud 20%, money 18%, practical 13%, other 9%, procedural 5%, courts 3%. Headline bonus words (pension/elderly/children/"эхлэн"): 39% hit vs 11%. Re-check monthly with `insights`.
 
+`MODEL_SCORE_OFFSET = -6`: Sonnet 5.6 scored 14 identical articles 6.2 points above Opus 5.5, so scores are shifted back to keep all cut-offs comparable. Re-measure when MODEL changes. The prompt also bans phrases about "the article" and requires the hook (names, company, province, accusation) in the headline.
+
 ## Cross-run dedup (`is_duplicate_of_recent`) — 3 tiers, cost-minimizing
 - Free `_title_similarity` (Jaccard word-overlap, words ≥4 chars).
 - `≥0.60` → duplicate (free). `<0.12` → unique (free, common case). `0.12–0.60` → one short Claude call comparing the new story (title + bullets) against the top ~6 similar recent stories (title + stored bullets, each capped 300 chars). "Same event" explicitly includes rewordings / different emphasised numbers / updated tallies of one incident; genuinely new developments are allowed through. Floor is 0.12 (was 0.18) because AI-retitling + Mongolian suffix morphology push real same-event rewordings down to ~0.15 Jaccard.
@@ -115,7 +117,7 @@ Hit rates behind the adjustments (Reels >10k views, Aug 27–Nov 17): human dram
 
 ## Sources (10 active; list of dicts in agent_ish.py SOURCES)
 Each dict: `name`, one of `rss` or `listing`, `link_pattern` (regex), `base_url`, `article_selector` (comma-sep CSS fallback chain), optional `use_proxy`.
-- ikon.mn (RSS), MONTSAME ×3 (/mn/more/8 news, /more/18 politics, /more/10 economy), tovch.mn ×2 (/politics,/society; pattern `/n/[a-z0-9]+`), eguur.mn ×2 (WP category URLs, pattern `eguur\.mn/\d{5,}/`), **zarig.mn ×2** (/politics,/society; pattern `zarig\.mn/(?!busad$|live$)[a-z0-9]{3,5}$`).
+- ikon.mn (RSS), MONTSAME (RSS `/mn/rss.xml` since Dec 22 2026; category pages are script-only shells), tovch.mn ×2 (/politics,/society; pattern `/n/[a-z0-9]+`), eguur.mn ×2 (WP category URLs, pattern `eguur\.mn/\d{5,}/`), **zarig.mn ×2** (/politics,/society; pattern `zarig\.mn/(?!busad$|live$)[a-z0-9]{3,5}$`).
 - BENCHED (commented out): gogo.mn, news.mn — IP/DNS-blocked from GitHub even via curl_cffi + free proxies. `use_proxy` infra + `fetch_via_proxy`/`get_proxy_pool` remain in code (proxyscrape jsdelivr JSON list).
 
 ## Anti-blocking
@@ -149,7 +151,7 @@ Repairs truncation: strips ```json fences; if invalid, trims to last `}`; else c
 - **max_tokens too low** (900/1000) truncated JSON → lost stories. Now 8000 in both `summarize` and `synthesize_cluster` (Opus thinking).
 - **[R-01] Stale-base regression (2026-08-26)**: commit d6a2228 replaced agent_ish.py with an older copy and silently dropped the July audit fixes (feed/reel state, SSRF guard, fetch retry, prefilter fallback cap, hashtags, dedup fixes). Restored 2026-11-18. Always start edits from the latest `main`, never from a local/older copy; check `git diff` size before committing.
 - **Same article counted twice (fixed Dec 22 2026)**: outlets list one article in both -pol and -soc sections. 91 of 93 "multi-source" stories were one URL twice: it used 2 of 10 prefilter places, was sent to Claude twice and earned the +3 multi-source bonus. `collect_candidates` now passes `taken` URLs between sections; the bonus counts distinct outlets only.
-- **Silent source (fixed Dec 22 2026)**: MONTSAME changed links from `/mn/read/N` to `/mn/article/ID` and gave "0 new" from Nov 16. `warn_silent_sources` now prints a `::warning::` after 2 empty days.
+- **Silent source (fixed Dec 22 2026)**: MONTSAME rebuilt its site and gave "0 new" from Nov 16 (list pages became script-only; fixed by using its RSS feed). `warn_silent_sources` now prints a `::warning::` after 2 empty days.
 - **Supply must be counted from run logs, not the DB**: unposted rows are deleted after 5 days, so DB counts understate it.
 - **posted_log.txt not committed**: digest.yml must `git add -f posted_log.txt` (if present) or the repost guard starts empty every run.
 - **Collector INSERT must be OR IGNORE** (REPLACE resets posted=0 → reposts).

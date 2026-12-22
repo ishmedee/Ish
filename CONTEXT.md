@@ -9,7 +9,7 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 - Scheduler: **cron-job.org only** (GitHub's native cron never fires reliably for this private repo). Each job POSTs to the workflow_dispatch endpoint with `{"ref":"main","inputs":{"mode":"<mode>"}}`.
 - Secrets (GitHub Actions env): `ANTHROPIC_API_KEY`, `FB_PAGE_TOKEN` (permanent, never-expiring page token), `FB_PAGE_ID`. Never hardcode.
 - Meta app "Ish Poster" is in **Live mode** (required for API posts to be publicly visible; Development mode restricted their audience). Privacy policy at `privacy.html` hosted via GitHub Pages was required to go Live.
-- Claude model string: `claude-opus-5-5` (thinking always on → every `max_tokens` is a generous ceiling; `[usage]` line prints tokens + est. cost per collect run).
+- Claude model string: `claude-sonnet-5-6` since Dec 22 2026 (was Opus 5.5; half the price). Thinking always on → every `max_tokens` is a generous ceiling. Effort is explicit: `EFFORT_WRITE` medium (prefilter, summaries), `EFFORT_CHECK` low (dedup, grouping, shortening). `[usage]` prints tokens, cache use and est. cost per run.
 
 ## Files
 - `agent_ish.py` — main (~2400 lines). All modes + scraping + scoring + dedup + FB posting + insights + proxy infra.
@@ -46,8 +46,8 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 - **Fresh only**: stories older than 2 days are never posted. **Thread fatigue cap**: ≤2 posts per running story in 4 days unless a breakout (score ≥75). **Short cards**: ≤600 chars, headline ≤80.
 
 ## Key constants (agent_ish.py)
-- `MODEL = "claude-opus-5-5"`
-- `MAX_PER_SOURCE = 6` default; `SOURCE_MAX` per-source overrides (zarig/eguur 8, MONTSAME 3/3/2, tovch 3/3) via `source_cap(src)`; total still capped at 40 by round-robin
+- `MODEL = "claude-sonnet-5-6"`
+- `MAX_PER_SOURCE = 6` default; `SOURCE_MAX` per-source overrides (ikon 12, zarig/eguur 8, MONTSAME 15, tovch 3/3) via `source_cap(src)`; total capped at `MAX_CANDIDATES = 60` by round-robin
 - `MAX_ARTICLES_PER_RUN = 12` (legacy, unused)
 - `MIN_ARTICLE_CHARS = 400` (skip stubs)
 - `MAX_FETCH_ATTEMPTS = 3`; `FETCH_RETRY_MAX_AGE_DAYS = 2` (bounded cross-run retry for transient article-fetch failures)
@@ -56,7 +56,7 @@ Automated Mongolian news service. Scrapes Mongolian news sites → Claude API fi
 - `MAX_QUEUE_AGE_DAYS = 5` (housekeeping delete of stale unposted rows); `MAX_POST_AGE_DAYS = 2` (freshness gate in `pick_story_to_post`)
 - `THREAD_WINDOW_DAYS = 4`, `THREAD_MAX_POSTS = 2`, `THREAD_BREAKOUT_SCORE = 75`
 - `PRIME_HOUR = 21`, `PRIME_HOLD_HOURS = (17, 19)`, `PRIME_HOLD_SCORE = 65`
-- `PREFILTER_HOT_KEEP = 8` (was 6 until Dec 10 2026)
+- `PREFILTER_KEEP = 10`, `PREFILTER_FILLER_UNTIL = 8` (weak titles only top up to 8); `SOURCE_SILENT_DAYS = 2`
 - `TITLE_MAX_CHARS = 80`, `BULLET_MAX_CHARS = 110`, `WHY_MAX_CHARS = 120`, `CARD_MAX_CHARS = 600`
 - `TOPIC_ADJ` (see Scoring), `HEADLINE_BONUS = 5` + `HEADLINE_BONUS_RE`
 - `COMMENT_PROMPT_MIN_SCORE = 55`, `COMMENT_PROMPT_SKIP_TOPICS = {"human_drama"}`
@@ -70,10 +70,10 @@ Also table `seen(url)` for dedup of already-processed URLs, plus `fetch_attempts
 ## Collector pipeline (`run_collector`)
 1. `collect_candidates(con)` → all sources → list of `(src_dict, title, url)`, capped at 40 by source-balanced round-robin (one candidate per source per round).
 2. **mark ALL candidates seen BEFORE prefilter** (critical: else rejected titles return every run, waste tokens, block per-source quota).
-3. `prefilter_titles(client, candidates, covered=recent_covered_titles(con))` → ONE batch Claude call rating each title 0–100 for audience pull (reach/shares/comments/follows). The prompt also lists the last ≤30 queued/posted titles (3 days): a title that only re-reports one of them (same event, same facts) scores 0–5 and never reaches the summary call; a genuine new development is scored normally. Filler slots exclude 0–5. Thread cap stays at 2 posts/story — the user decided 3 is too many. Keeps **top 8 hot (score ≥30, `PREFILTER_HOT_KEEP`) + 2 filler (6–29)**; raised from 6 on Dec 10 2026 because ~7 stories/day for 6 posts forced low scorers onto the page. Returns `(src,title,url,pol_guess)` tuples. On parse error, wrong-length output, or any prefilter exception, the deterministic fallback keeps a source-balanced ≤8 candidates instead of all 40. (This is the main cost gate.)
+3. `prefilter_titles(client, candidates, covered=recent_covered_titles(con))` → ONE batch Claude call rating each title 0–100 for audience pull (reach/shares/comments/follows). The prompt also lists the last ≤30 queued/posted titles (3 days): a title that only re-reports one of them (same event, same facts) scores 0–5 and never reaches the summary call; a genuine new development is scored normally. Filler slots exclude 0–5. Thread cap stays at 2 posts/story — the user decided 3 is too many. Keeps the **top 10 titles scoring ≥30**; 6–29 only top up to 8. Scores come back as a JSON object keyed by title number (a bare array once came back one item long and voided the run). Returns `(src,title,url,pol_guess)` tuples. On parse error, wrong-length output, or any prefilter exception, the deterministic fallback keeps a source-balanced ≤8 candidates instead of all 40. (This is the main cost gate.)
 4. For survivors: `fetch_article_text(url, selector, use_proxy)` → returns `(text, image_url)` where image_url is og:image/twitter:image. Transient fetch failures (exception, empty text, or `<MIN_ARTICLE_CHARS`) use `fetch_attempts` for bounded cross-run retry: maximum 3 attempts or 2 days from the first failure. Only failed survivors are temporarily removed from `seen`; rejected prefilter titles remain seen.
 5. `cluster_candidates` groups same-event articles; `synthesize_cluster` merges multi-source into one summary.
-6. `summarize` (single) or synth (multi) → JSON via `_parse_json_lenient`. Both share `OUTPUT_SCHEMA` + `SCORING_RULES` (formatted by `_prompt_kwargs()`, incl. today's date rule). Fields: `title (≤80), category, bullets[3] (≤110 each), why (≤120), full_text, hashtags[3], newsworthy, topic, felt_stakes, conflict, novelty (0-100), mongolia_related(bool), block(bool)`. **max_tokens=8000** (Opus thinking counts against it; was 2200 on Sonnet). `hashtags` = 3 story-specific Mongolian tags (no `#`, no spaces); sanitized by `_clean_hashtags` at collect time and stored in the `hashtags` column.
+6. `summarize` (single) or synth (multi) → JSON via `_parse_json_lenient`. Both share `OUTPUT_SCHEMA` + `SCORING_RULES` (formatted into the cached system block by `_system_blocks()`, incl. today's date rule). Fields: `title (≤80), category, bullets[3] (≤110 each), why (≤120), full_text, hashtags[3], newsworthy, topic, felt_stakes, conflict, novelty (0-100), mongolia_related(bool), block(bool)`. **max_tokens=8000** (Opus thinking counts against it; was 2200 on Sonnet). `hashtags` = 3 story-specific Mongolian tags (no `#`, no spaces); sanitized by `_clean_hashtags` at collect time and stored in the `hashtags` column.
 7. Filters: skip not-newsworthy, skip `block`.
 8. `enforce_card_length`: if the card exceeds 600 chars or the title 80, drop the 3rd bullet if that fixes it, else ONE small Claude call to tighten (falls back to the trimmed version). Runs before dedup so dedup sees the stored title.
 9. `is_duplicate_of_recent` cross-run dedup (see below). Then skip foreign not `mongolia_related`.
@@ -93,6 +93,8 @@ TOPIC_ADJ = human_drama +14, confrontation +8, fraud +8, money +8, practical -3,
 (Dec 10 2026 retune from 109 Reels: human drama 36% viral, money 25%, confrontation 9%, practical 7%, other 0%; was +10/+8/+8/+6/0/0/-10/-15. The practical definition now says disaster-level warnings and household-wide fuel/heating rules = high felt_stakes, routine schedules = low.)
 ```
 Hit rates behind the adjustments (Reels >10k views, Aug 27–Nov 17): human drama 27%, confrontation 22%, fraud 20%, money 18%, practical 13%, other 9%, procedural 5%, courts 3%. Headline bonus words (pension/elderly/children/"эхлэн"): 39% hit vs 11%. Re-check monthly with `insights`.
+
+`MODEL_SCORE_OFFSET = -6`: Sonnet 5.6 scored 14 identical articles 6.2 points above Opus 5.5, so scores are shifted back to keep all cut-offs comparable. Re-measure when MODEL changes. The prompt also bans phrases about "the article" and requires the hook (names, company, province, accusation) in the headline.
 
 ## Cross-run dedup (`is_duplicate_of_recent`) — 3 tiers, cost-minimizing
 - Free `_title_similarity` (Jaccard word-overlap, words ≥4 chars).
@@ -115,7 +117,7 @@ Hit rates behind the adjustments (Reels >10k views, Aug 27–Nov 17): human dram
 
 ## Sources (10 active; list of dicts in agent_ish.py SOURCES)
 Each dict: `name`, one of `rss` or `listing`, `link_pattern` (regex), `base_url`, `article_selector` (comma-sep CSS fallback chain), optional `use_proxy`.
-- ikon.mn (RSS), MONTSAME ×3 (/mn/more/8 news, /more/18 politics, /more/10 economy), tovch.mn ×2 (/politics,/society; pattern `/n/[a-z0-9]+`), eguur.mn ×2 (WP category URLs, pattern `eguur\.mn/\d{5,}/`), **zarig.mn ×2** (/politics,/society; pattern `zarig\.mn/(?!busad$|live$)[a-z0-9]{3,5}$`).
+- ikon.mn (RSS), MONTSAME (RSS `/mn/rss.xml` since Dec 22 2026; category pages are script-only shells), tovch.mn ×2 (/politics,/society; pattern `/n/[a-z0-9]+`), eguur.mn ×2 (WP category URLs, pattern `eguur\.mn/\d{5,}/`), **zarig.mn ×2** (/politics,/society; pattern `zarig\.mn/(?!busad$|live$)[a-z0-9]{3,5}$`).
 - BENCHED (commented out): gogo.mn, news.mn — IP/DNS-blocked from GitHub even via curl_cffi + free proxies. `use_proxy` infra + `fetch_via_proxy`/`get_proxy_pool` remain in code (proxyscrape jsdelivr JSON list).
 
 ## Anti-blocking
@@ -148,6 +150,9 @@ Repairs truncation: strips ```json fences; if invalid, trims to last `}`; else c
 - **[B-02] Source-order cap regression re-fixed**: never slice candidates in source order before scoring. Keep the 40-title prefilter budget source-balanced by round-robin so every source is represented before earlier sources receive another slot.
 - **max_tokens too low** (900/1000) truncated JSON → lost stories. Now 8000 in both `summarize` and `synthesize_cluster` (Opus thinking).
 - **[R-01] Stale-base regression (2026-08-26)**: commit d6a2228 replaced agent_ish.py with an older copy and silently dropped the July audit fixes (feed/reel state, SSRF guard, fetch retry, prefilter fallback cap, hashtags, dedup fixes). Restored 2026-11-18. Always start edits from the latest `main`, never from a local/older copy; check `git diff` size before committing.
+- **Same article counted twice (fixed Dec 22 2026)**: outlets list one article in both -pol and -soc sections. 91 of 93 "multi-source" stories were one URL twice: it used 2 of 10 prefilter places, was sent to Claude twice and earned the +3 multi-source bonus. `collect_candidates` now passes `taken` URLs between sections; the bonus counts distinct outlets only.
+- **Silent source (fixed Dec 22 2026)**: MONTSAME rebuilt its site and gave "0 new" from Nov 16 (list pages became script-only; fixed by using its RSS feed). `warn_silent_sources` now prints a `::warning::` after 2 empty days.
+- **Supply must be counted from run logs, not the DB**: unposted rows are deleted after 5 days, so DB counts understate it.
 - **posted_log.txt not committed**: digest.yml must `git add -f posted_log.txt` (if present) or the repost guard starts empty every run.
 - **Collector INSERT must be OR IGNORE** (REPLACE resets posted=0 → reposts).
 - **[B-04] Stray GitHub schedule regression re-fixed**: `workflow_dispatch` is the only trigger; the rogue native cron was removed.
@@ -156,7 +161,7 @@ Repairs truncation: strips ```json fences; if invalid, trims to last `}`; else c
 - **Currency**: old.mongolbank.mn dead → use monxansh mirror.
 - **Rewording dedup miss**: the dedup free-exit floor must stay ≤0.12 and the Stage-2 AI check must include bullets (both sides) with the "rewordings/updated tallies = same event" prompt — titles-only + 0.18 floor let the same event post 2-3× (e.g. 2026-07-20 Naadam casualty roundup posted 3× in one day). The ≥0.60 auto-dup gate must NOT be lowered (Trump/Macron greeting pair sits at 0.56 and is genuinely distinct).
 
-## Cost (per collect run, history): 38¢ → 31¢ (cheap dedup) → 21¢ (title prefilter) → Opus 5.5 since Sept 2026 (actual per-run cost printed by the `[usage]` line; the Nov 2026 audience prompt + rare card-shorten call add roughly 1–2¢). Quota (8 hot + 2 filler since Dec 10 2026, ~+$5–6/month vs 6+2) + 2×/day keeps it bounded. Weather & currency = $0 (no AI). Prompt caching evaluated = not worth it (unique article text dominates, small cacheable portion).
+## Cost (per collect run, history): 38¢ → 31¢ (cheap dedup) → 21¢ (title prefilter) → Opus 5.5 since Sept 2026 (actual per-run cost printed by the `[usage]` line; the Nov 2026 audience prompt + rare card-shorten call add roughly 1–2¢). Quota (8 hot + 2 filler since Dec 10 2026, ~+$5–6/month vs 6+2) + 2×/day keeps it bounded. Weather & currency = $0 (no AI). Prompt caching ON since Dec 22 2026: role + schema + scoring rules live in one cached system block (`_system_blocks()`); never put per-story text there.
 
 ## Known harmless git warnings (Windows)
 - `cd ish\ish` error (already in folder — skip redundant cd).

@@ -38,6 +38,13 @@ list.
   other −5), prime-slot hold (best ≥65 story saved for 21:00). Poster is
   `0 8,11,13,17,19,21` (6/day). Next review ~2 weeks after Dec 10.
 
+- **Dec 22 2026 review**: median 754 / 15.4% viral since Dec 10 (vs 734 /
+  13.0% before: not yet distinguishable). Human drama median 6,344, 38%
+  viral. The 21:00 advantage (n=11) did not hold up; hold left in place,
+  unproven. Changes: Sonnet 5.6 + prompt caching, same-URL dedup, 10
+  distinct titles per run, prefilter favours human drama over procedural,
+  ikon cap 12, MONTSAME link fix, silent-source warning.
+
 ## Operating loop (when the user does ask for work)
 1. User gives a goal.
 2. You scope it: which files, what changes, what must not break. State this

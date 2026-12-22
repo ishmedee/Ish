@@ -8,7 +8,18 @@ def cost(m, u):
     p = PRICE[m]
     return (u["in"]*p[0] + u["out"]*p[1] + u["cw"]*p[2] + u["cr"]*p[3]) / 1e6
 
+def diag():
+    import re
+    from collections import Counter
+    for u in ("https://montsame.mn/mn/more/8", "https://montsame.mn/mn/more/18", "https://montsame.mn/mn", "https://montsame.mn/mn/rss", "https://montsame.mn/sitemap.xml", "https://montsame.mn/robots.txt"):
+        try:
+            r = A.fetch_html(u); b = r.text
+            h = re.findall(r'href="([^"]+)"', b)
+            print("DIAG " + json.dumps({"u": u, "st": r.status_code, "final": str(getattr(r, "url", "")), "ct": r.headers.get("content-type"), "len": len(b), "pat": Counter(re.sub(r"[^/]+$", "*", x) for x in h).most_common(25), "article_in_body": len(re.findall(r"/article/", b)), "sample": h[:60], "scripts": re.findall(r'src="([^"]+)"', b)[:12], "api": sorted(set(re.findall(r'https?://[a-z0-9.-]*(?:api|cms|graphql)[^"\\\\ ]{0,80}', b)))[:10], "head": b[:500], "around": [b[m.start()-200:m.end()+200] for m in list(re.finditer(r"/article/|slug|datePublished", b))[:3]]}, ensure_ascii=False))
+        except Exception as e: print("DIAG_FAIL", u, repr(e)[:300])
+
 def run():
+    diag()
     con = A.db_init()
     cands = A.collect_candidates(con)
     client = A.Anthropic(); A._install_usage_tracker(client)
@@ -27,8 +38,8 @@ def run():
         except Exception as e: print("CMP_MONT fail", u, e)
     sel = {s["name"]: s["article_selector"] for s in A.SOURCES}
     rows, seen = [], {}
-    for r in con.execute("SELECT url,source,topic FROM digests WHERE collected_date>='2026-12-14' AND posted=1 ORDER BY views DESC NULLS LAST, run_at DESC"):
-        if seen.get(r[2], 0) < 2 and len(rows) < 8: rows.append(r); seen[r[2]] = seen.get(r[2], 0) + 1
+    for r in con.execute("SELECT url,source,topic FROM digests WHERE collected_date>='2026-12-10' AND posted=1 ORDER BY views DESC NULLS LAST, run_at DESC"):
+        if seen.get(r[2], 0) < 3 and len(rows) < 14: rows.append(r); seen[r[2]] = seen.get(r[2], 0) + 1
     arts = []
     for url, src, _ in rows:
         try:
@@ -36,7 +47,7 @@ def run():
             if len(txt) >= A.MIN_ARTICLE_CHARS: arts.append((src, url, txt))
         except Exception as e: print("fetch fail", url, e)
     for m in (OPUS, SONNET):
-        use(m)
+        use(m); A.MODEL_SCORE_OFFSET = 0
         for src, url, txt in arts:
             t0 = time.time()
             try:
